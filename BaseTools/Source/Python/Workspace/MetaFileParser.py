@@ -38,6 +38,37 @@ hexVersionPattern = re.compile(r'0[xX][\da-f-A-F]{5,8}')
 decVersionPattern = re.compile(r'\d+\.\d+')
 CODEPattern = re.compile(r"{CODE\([a-fA-F0-9Xx\{\},\s]*\)}")
 
+## Dictionaries read and updated by DscParser._PostProcess, used to memoize it
+POST_PROCESS_GLOBAL_DICTS = ("gEdkGlobal", "gCommandLineDefines", "gGlobalDefines", "gPlatformPcds", "gPlatformOtherPcds")
+POST_PROCESS_PARSER_DICTS = ("_Symbols", "_IdMapping")
+POST_PROCESS_SKIP_ATTRS = frozenset(POST_PROCESS_PARSER_DICTS) | frozenset(("_Arch", "_RawTable", "MetaFile", "_Finished", "_GuidDict", "_PostProcessCache"))
+POST_PROCESS_CACHE_SIZE = 4
+_NOT_PRESENT = object()
+
+def _PostProcessDictMatches(Current, Pre, Delta):
+    """Return True if Current equals the Pre snapshot.
+
+    Keys written by the cached post-process (Delta) may also hold the value
+    that post-process produced, so a parser's own outputs do not cause a miss.
+    """
+    for Key in Pre:
+        if Key not in Current:
+            return False
+    for Key, Value in Current.items():
+        PreValue = Pre.get(Key, _NOT_PRESENT)
+        if Key in Delta:
+            if Value != Delta[Key] and (PreValue is _NOT_PRESENT or Value != PreValue):
+                return False
+        elif PreValue is _NOT_PRESENT or Value != PreValue:
+            return False
+    return True
+
+def _PostProcessCopyValue(Value):
+    """Return an independent copy of container values; other values are shared."""
+    if isinstance(Value, (dict, list, set)):
+        return copy.deepcopy(Value)
+    return Value
+
 ## A decorator used to parse macro definition
 def ParseMacro(Parser):
     def MacroParser(self):
@@ -955,6 +986,11 @@ class DscParser(MetaFileParser):
 
         self._Content = None
 
+        # Results of previous post-process runs, most recent first. Kept across
+        # re-initialization; entries are only reused for the same raw table.
+        if not hasattr(self, "_PostProcessCache"):
+            self._PostProcessCache = []
+
     ## Parser starter
     def Start(self):
         Content = ''
@@ -1353,7 +1389,128 @@ class DscParser(MetaFileParser):
                 Macros[PcdName.strip()] = TmpValue
         return Macros
 
+    ## Post-process the DSC, reusing a previous result when its inputs are unchanged
+    #
+    # WorkspaceDatabase.CreateBuildObject() and DscBuildData request a fresh
+    # post-process of the same platform DSC several times per build with
+    # identical inputs. Each run re-evaluates every directive, macro and PCD
+    # of the platform, so replay the recorded effects of a matching run.
+    #
     def _PostProcess(self):
+        """Run the DSC post-process, or replay a cached run with identical inputs."""
+        Live = self._PostProcessInputs()
+        for Entry in self._PostProcessCache:
+            if self._PostProcessEntryMatches(Entry, Live):
+                self._ReplayPostProcess(Entry, Live)
+                return
+        Entry = self._RecordPostProcess(Live)
+        if Entry is not None:
+            self._PostProcessCache.insert(0, Entry)
+            del self._PostProcessCache[POST_PROCESS_CACHE_SIZE:]
+
+    def _PostProcessInputs(self):
+        """Return the live dictionaries read and written by the post-process."""
+        Result = {}
+        for Name in POST_PROCESS_GLOBAL_DICTS:
+            Result[Name] = getattr(GlobalData, Name)
+        for Name in POST_PROCESS_PARSER_DICTS:
+            Result[Name] = getattr(self, Name)
+        return Result
+
+    def _RawTableFingerprint(self):
+        """Return a fingerprint of the raw table content, including disabled records."""
+        Content = self._RawTable.CurrentContent
+        Disabled = []
+        for Item in Content:
+            if Item[-1] < 0:
+                Disabled.append(Item[0])
+        return (len(Content), tuple(Disabled))
+
+    def _PostProcessEntryMatches(self, Entry, Live):
+        """Return True if the cached Entry is valid for the current inputs."""
+        if Entry["RawTable"] is not self._RawTable:
+            return False
+        if Entry["Raw"] != self._RawTableFingerprint():
+            return False
+        if Entry["BuildOption"] != repr(GlobalData.BuildOptionPcd):
+            return False
+        for Name, Current in Live.items():
+            if not _PostProcessDictMatches(Current, Entry["Pre"][Name], Entry["Delta"][Name]):
+                return False
+        return True
+
+    def _ReplayPostProcess(self, Entry, Live):
+        """Apply a cached post-process result to the parser and GlobalData."""
+        for Name, Current in Live.items():
+            Current.update(Entry["Delta"][Name])
+        GlobalData.gPlatformDefines = dict(Entry["Defines"])
+        for Name, Value in Entry["Attrs"].items():
+            Existing = self.__dict__.get(Name, _NOT_PRESENT)
+            if isinstance(Existing, dict) and isinstance(Value, dict):
+                Existing.clear()
+                Existing.update(copy.deepcopy(Value))
+            else:
+                setattr(self, Name, _PostProcessCopyValue(Value))
+        for IncludedFile in Entry["Included"]:
+            DscParser.IncludedFiles.add(IncludedFile)
+        self._PostProcessed = True
+
+    def _RecordPostProcess(self, Live):
+        """Run the post-process and return a cache entry describing its effects.
+
+        Returns None when the effects cannot be replayed safely (a dictionary
+        was replaced or had keys removed).
+        """
+        Pre = {}
+        for Name, Current in Live.items():
+            Pre[Name] = dict(Current)
+        PreAttrs = {}
+        for Name, Value in self.__dict__.items():
+            if isinstance(Value, (dict, list, set)):
+                PreAttrs[Name] = (Value, copy.copy(Value))
+            else:
+                PreAttrs[Name] = (Value, Value)
+        Raw = self._RawTableFingerprint()
+        BuildOption = repr(GlobalData.BuildOptionPcd)
+        IncludedBefore = set(DscParser.IncludedFiles)
+
+        self._PostProcessWork()
+
+        Cacheable = True
+        Delta = {}
+        for Name, Current in self._PostProcessInputs().items():
+            if Current is not Live[Name]:
+                Cacheable = False
+            Changed = {}
+            for Key, Value in Current.items():
+                PreValue = Pre[Name].get(Key, _NOT_PRESENT)
+                if PreValue is _NOT_PRESENT or PreValue != Value:
+                    Changed[Key] = Value
+            for Key in Pre[Name]:
+                if Key not in Current:
+                    Cacheable = False
+            Delta[Name] = Changed
+        if not Cacheable:
+            return None
+        Attrs = {}
+        for Name, Value in self.__dict__.items():
+            if Name in POST_PROCESS_SKIP_ATTRS:
+                continue
+            Old = PreAttrs.get(Name, (_NOT_PRESENT, _NOT_PRESENT))
+            if Value is not Old[0] or Value != Old[1]:
+                Attrs[Name] = _PostProcessCopyValue(Value)
+        return {
+            "RawTable": self._RawTable,
+            "Raw": Raw,
+            "BuildOption": BuildOption,
+            "Pre": Pre,
+            "Delta": Delta,
+            "Defines": dict(GlobalData.gPlatformDefines),
+            "Attrs": Attrs,
+            "Included": set(DscParser.IncludedFiles) - IncludedBefore,
+        }
+
+    def _PostProcessWork(self):
         Processer = {
             MODEL_META_DATA_SECTION_HEADER                  :   self.__ProcessSectionHeader,
             MODEL_META_DATA_SUBSECTION_HEADER               :   self.__ProcessSubsectionHeader,
