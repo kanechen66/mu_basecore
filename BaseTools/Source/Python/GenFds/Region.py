@@ -56,8 +56,7 @@ class Region(object):
                 PadByte = pack('B', 0xFF)
             else:
                 PadByte = pack('B', 0)
-            for i in range(0, Size):
-                Buffer.write(PadByte)
+            Buffer.write(PadByte * Size)
 
     ## AddToBuffer()
     #
